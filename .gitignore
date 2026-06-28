@@ -1,0 +1,26 @@
+.DS_Store
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+
+# Research data and generated results are intentionally not versioned.
+data/raw/
+data/interim/
+data/processed/
+outputs/
+demo_data/
+*.ome.zarr/
+
+# Model artifacts
+checkpoints/
+*.ckpt
+*.pt
+*.pth
+
