@@ -9,6 +9,8 @@ __pycache__/
 htmlcov/
 build/
 dist/
+MSc_thesis_SR_upscaling.docx
+~$*.docx
 
 # Research data and generated results are intentionally not versioned.
 data/raw/
@@ -23,4 +25,3 @@ checkpoints/
 *.ckpt
 *.pt
 *.pth
-

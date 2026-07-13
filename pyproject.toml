@@ -21,6 +21,7 @@ classifiers = [
 ]
 dependencies = [
   "numpy>=2.0",
+  "pillow>=10.1",
   "scipy>=1.14",
   "scikit-image>=0.25",
   "tifffile>=2025.2.18",
@@ -54,7 +55,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.pytest.ini_options]
-addopts = "-ra"
+addopts = "-ra -p no:napari -p no:zarr -p no:npe2 -p no:napari-plugin-engine"
 testpaths = ["tests"]
 
 [tool.ruff]

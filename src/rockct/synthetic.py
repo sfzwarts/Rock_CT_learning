@@ -22,7 +22,9 @@ def make_synthetic_rock(
     minimum = min(shape)
     for _ in range(14):
         center = np.array([rng.integers(6, length - 6) for length in shape])
-        radius = float(rng.uniform(max(2.0, minimum * 0.035), minimum * 0.09))
+        minimum_radius = max(1.5, minimum * 0.035)
+        maximum_radius = max(minimum_radius + 0.5, minimum * 0.09)
+        radius = float(rng.uniform(minimum_radius, maximum_radius))
         distance_squared = (zz - center[0]) ** 2 + (yy - center[1]) ** 2 + (xx - center[2]) ** 2
         void |= distance_squared <= radius**2
 

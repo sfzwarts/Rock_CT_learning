@@ -13,12 +13,22 @@ from typing import Any
 import numpy as np
 
 from rockct import __version__
+from rockct.cracks import trace_cracks
+from rockct.interactive import launch_napari_comparison, prepare_interactive_comparison
 from rockct.io import load_volume, save_tiff_volume
 from rockct.metadata import ScanMetadata
+from rockct.registration import register_pair_to_high_grid
 from rockct.segmentation import segment_void
-from rockct.superresolution import compare_binary_masks, compare_images, interpolate_volume
+from rockct.sr_data import estimate_integer_scale, write_paired_patch_dataset
+from rockct.superresolution import (
+    available_superresolution_methods,
+    compare_binary_masks,
+    compare_images,
+    interpolate_volume,
+)
 from rockct.synthetic import downsample_mean, make_synthetic_rock
 from rockct.topology import compute_morphology, iter_local_morphology
+from rockct.visualization import render_sr_comparison
 
 
 def _json_print(data: dict[str, Any]) -> None:
@@ -308,6 +318,357 @@ def command_sr_baseline(args: argparse.Namespace) -> int:
     return 0
 
 
+def _sr_validation_report(
+    *,
+    candidate: np.ndarray,
+    reference: np.ndarray,
+    candidate_path: Path,
+    reference_path: Path,
+    voxel_size_um: tuple[float, float, float],
+    mask_mode: str,
+) -> dict[str, Any]:
+    if candidate.shape != reference.shape:
+        raise ValueError("candidate and reference must have matching shapes for validation")
+    candidate_segmentation = segment_void(candidate, mask_mode=mask_mode)
+    reference_segmentation = segment_void(reference, mask_mode=mask_mode)
+    common_sample = candidate_segmentation.sample_mask & reference_segmentation.sample_mask
+    candidate_void = candidate_segmentation.void_mask & common_sample
+    reference_void = reference_segmentation.void_mask & common_sample
+    return {
+        "rockct_version": __version__,
+        "candidate": str(candidate_path),
+        "reference": str(reference_path),
+        "shape_zyx": list(candidate.shape),
+        "voxel_size_um": list(voxel_size_um),
+        "image_comparison": compare_images(reference, candidate).to_dict(),
+        "binary_void_comparison": compare_binary_masks(reference_void, candidate_void),
+        "reference_morphology": compute_morphology(
+            reference_void,
+            common_sample,
+            voxel_size_um=voxel_size_um,
+        ).to_dict(),
+        "candidate_morphology": compute_morphology(
+            candidate_void,
+            common_sample,
+            voxel_size_um=voxel_size_um,
+        ).to_dict(),
+        "warning": (
+            "Validation uses automatic void segmentation; inspect masks and repeat "
+            "under threshold/model uncertainty before drawing scientific conclusions."
+        ),
+    }
+
+
+def command_prepare_sr_pair(args: argparse.Namespace) -> int:
+    output = Path(args.output)
+    low_path = Path(args.low)
+    high_path = Path(args.high)
+    low_metadata = ScanMetadata.from_json(args.low_metadata)
+    high_metadata = ScanMetadata.from_json(args.high_metadata)
+    low = load_volume(low_path)
+    high = load_volume(high_path)
+    low_on_high, registered_high, registration = register_pair_to_high_grid(
+        low,
+        high,
+        upsample_factor=args.upsample_factor,
+        shift_order=args.shift_order,
+    )
+
+    output.mkdir(parents=True, exist_ok=True)
+    low_grid_path = output / "low_on_high_grid.tif"
+    registered_path = output / "registered_hr.tif"
+    save_tiff_volume(low_grid_path, low_on_high)
+    save_tiff_volume(registered_path, registered_high)
+
+    high_values = high_metadata.to_dict()
+    high_values.update(
+        {
+            "scan_id": f"{high_metadata.scan_id or high_path.stem}_registered",
+            "notes": (
+                f"Rigidly registered to {low_path} after LR was resampled to the HR grid. "
+                f"Original notes: {high_metadata.notes or ''}"
+            ),
+        }
+    )
+    registered_metadata = ScanMetadata.from_dict(high_values)
+    registered_metadata.to_json(output / "registered_hr.json")
+
+    low_grid_values = low_metadata.to_dict()
+    low_grid_values.update(
+        {
+            "voxel_size_um": list(high_metadata.voxel_size_um),
+            "scan_id": f"{low_metadata.scan_id or low_path.stem}_on_high_grid",
+            "notes": (
+                f"LR image resampled to HR grid for registration diagnostics. "
+                f"Original notes: {low_metadata.notes or ''}"
+            ),
+        }
+    )
+    ScanMetadata.from_dict(low_grid_values).to_json(output / "low_on_high_grid.json")
+
+    report = {
+        "rockct_version": __version__,
+        "low": str(low_path),
+        "high": str(high_path),
+        "outputs": {
+            "low_on_high_grid": str(low_grid_path),
+            "registered_hr": str(registered_path),
+            "registered_hr_metadata": str(output / "registered_hr.json"),
+        },
+        "registration": registration.to_dict(),
+        "low_metadata": low_metadata.to_dict(),
+        "high_metadata": high_metadata.to_dict(),
+        "warning": (
+            "This is rigid translation only. For deformed time-lapse scans, add affine, "
+            "non-rigid registration, or DVC before interpreting crack growth."
+        ),
+    }
+    _write_json(output / "pair_registration.json", report)
+    print(f"Prepared registered SR pair in {output}")
+    _json_print(report["registration"])
+    return 0
+
+
+def command_prepare_sr_patches(args: argparse.Namespace) -> int:
+    low_metadata = ScanMetadata.from_json(args.low_metadata)
+    high_metadata = ScanMetadata.from_json(args.high_metadata)
+    scale = (
+        tuple(int(value) for value in args.scale)
+        if args.scale
+        else estimate_integer_scale(low_metadata, high_metadata)
+    )
+    report = write_paired_patch_dataset(
+        load_volume(args.low),
+        load_volume(args.high),
+        args.output,
+        scale_zyx=scale,
+        patch_size_hr_yx=(args.patch_size[0], args.patch_size[1]),
+        stride_hr_yx=None if args.stride is None else (args.stride[0], args.stride[1]),
+        z_stride_hr=args.z_stride,
+        context_slices=args.context_slices,
+        max_patches=args.max_patches,
+        seed=args.seed,
+    )
+    _write_json(Path(args.output) / "patch_dataset.json", report.to_dict())
+    print(f"Wrote {report.patch_count} paired SR patches to {args.output}")
+    return 0
+
+
+def command_train_sr(args: argparse.Namespace) -> int:
+    from rockct.ml.sr_training import train_sr_from_patches
+
+    report = train_sr_from_patches(
+        args.patches,
+        args.output,
+        model_key=args.model,
+        scale=args.scale,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        learning_rate=args.learning_rate,
+        validation_fraction=args.validation_fraction,
+        features=args.features,
+        residual_blocks=args.residual_blocks,
+        device=args.device,
+        limit_patches=args.limit_patches,
+    )
+    print(f"Trained SR model written to {report['checkpoint']}")
+    _json_print({"final": report["history"][-1] if report["history"] else {}})
+    return 0
+
+
+def command_sr_infer(args: argparse.Namespace) -> int:
+    from rockct.ml.sr_inference import infer_sr_volume
+
+    source = Path(args.input)
+    output = Path(args.output)
+    reference = load_volume(args.reference) if args.reference else None
+    target_shape = (
+        reference.shape
+        if reference is not None
+        else (
+            tuple(int(value) for value in _triplet(args.target_shape, "--target-shape"))
+            if args.target_shape
+            else None
+        )
+    )
+    candidate, report = infer_sr_volume(
+        load_volume(source),
+        args.checkpoint,
+        target_shape=target_shape,
+        device=args.device,
+    )
+    output.mkdir(parents=True, exist_ok=True)
+    candidate_path = output / "sr_learned.tif"
+    save_tiff_volume(candidate_path, candidate)
+    report.update(
+        {
+            "input": str(source),
+            "output": str(candidate_path),
+            "reference": str(args.reference) if args.reference else None,
+        }
+    )
+    _write_json(output / "sr_inference.json", report)
+    print(f"Learned SR inference written to {candidate_path}")
+    return 0
+
+
+def command_validate_sr(args: argparse.Namespace) -> int:
+    candidate_path = Path(args.candidate)
+    reference_path = Path(args.reference)
+    reference = load_volume(reference_path)
+    candidate = load_volume(candidate_path)
+    if args.metadata:
+        voxel_size = ScanMetadata.from_json(args.metadata).voxel_size_um
+    elif args.voxel_size:
+        voxel_size = _triplet(args.voxel_size, "--voxel-size")
+    else:
+        raise ValueError("validate-sr requires --metadata PATH or --voxel-size Z Y X")
+    report = _sr_validation_report(
+        candidate=candidate,
+        reference=reference,
+        candidate_path=candidate_path,
+        reference_path=reference_path,
+        voxel_size_um=voxel_size,
+        mask_mode=args.mask_mode,
+    )
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=True)
+    _write_json(output / "sr_validation.json", report)
+    print(f"SR validation written to {output / 'sr_validation.json'}")
+    _json_print(report["image_comparison"])
+    return 0
+
+
+def command_sr_methods(args: argparse.Namespace) -> int:
+    methods = available_superresolution_methods()
+    if args.json:
+        _json_print({"methods": [method.to_dict() for method in methods]})
+        return 0
+
+    rows = [
+        (
+            method.key,
+            method.display_name,
+            method.family,
+            method.local_status,
+            method.dimensionality,
+        )
+        for method in methods
+    ]
+    headers = ("key", "name", "family", "status", "dimensionality")
+    widths = [
+        max(len(str(row[index])) for row in (*rows, headers))
+        for index in range(len(headers))
+    ]
+    print("  ".join(header.ljust(width) for header, width in zip(headers, widths, strict=True)))
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print("  ".join(str(value).ljust(width) for value, width in zip(row, widths, strict=True)))
+    print()
+    print("Statuses: implemented = runnable now; torch_scaffold = local architecture, needs")
+    print("trained checkpoint; external_adapter = documented target backend, not vendored.")
+    return 0
+
+
+def command_make_comparison(args: argparse.Namespace) -> int:
+    low_resolution = load_volume(args.low)
+    upscaled = load_volume(args.upscaled)
+    reference = load_volume(args.reference)
+    positions = (
+        None
+        if args.slice is None
+        else tuple(int(value) for value in _triplet(args.slice, "--slice"))
+    )
+    destination = render_sr_comparison(
+        low_resolution,
+        upscaled,
+        reference,
+        args.output,
+        positions_zyx=positions,
+    )
+    print(f"Comparison image written to {destination}")
+    return 0
+
+
+def command_view_comparison(args: argparse.Namespace) -> int:
+    low_resolution = load_volume(args.low)
+    upscaled = load_volume(args.upscaled)
+    reference = load_volume(args.reference)
+    data = prepare_interactive_comparison(
+        low_resolution,
+        upscaled,
+        reference,
+        include_segmentation=not args.no_segmentation,
+        mask_mode=args.mask_mode,
+    )
+    scale = (
+        ScanMetadata.from_json(args.metadata).voxel_size_um if args.metadata else (1.0, 1.0, 1.0)
+    )
+    launch_napari_comparison(data, scale_zyx=scale)
+    return 0
+
+
+def command_trace_cracks(args: argparse.Namespace) -> int:
+    output = Path(args.output)
+    input_paths = [Path(value) for value in args.inputs]
+    masks = [load_volume(path) > 0 for path in input_paths]
+    sample_mask = load_volume(args.sample_mask) > 0 if args.sample_mask else None
+    if args.metadata:
+        metadata = ScanMetadata.from_json(args.metadata)
+        voxel_size = metadata.voxel_size_um
+        metadata_values: dict[str, Any] | None = metadata.to_dict()
+    elif args.voxel_size:
+        voxel_size = _triplet(args.voxel_size, "--voxel-size")
+        metadata_values = None
+    else:
+        raise ValueError("trace-cracks requires --metadata PATH or --voxel-size Z Y X")
+
+    result = trace_cracks(
+        masks,
+        sample_mask=sample_mask,
+        voxel_size_um=voxel_size,
+        input_kind=args.input_kind,
+        min_crack_voxels=args.min_crack_voxels,
+        min_new_voxels=args.min_new_voxels,
+        min_initial_elongation=args.min_initial_elongation,
+        link_radius_voxels=args.link_radius,
+        boundary_tolerance_voxels=args.boundary_tolerance,
+    )
+
+    output.mkdir(parents=True, exist_ok=True)
+    label_paths = []
+    for index, labels in enumerate(result.track_label_volumes):
+        label_path = output / f"crack_tracks_t{index:03d}.tif"
+        save_tiff_volume(label_path, labels)
+        label_paths.append(str(label_path))
+
+    _write_local_csv(output / "crack_objects.csv", list(result.object_records))
+    _write_local_csv(output / "global_morphology.csv", list(result.global_records))
+    report = result.to_dict()
+    report.update(
+        {
+            "rockct_version": __version__,
+            "inputs": [str(path) for path in input_paths],
+            "sample_mask": str(args.sample_mask) if args.sample_mask else None,
+            "metadata": metadata_values,
+            "voxel_size_um": list(voxel_size),
+            "track_label_outputs": label_paths,
+            "warnings": [
+                (
+                    "For input-kind=void, crack candidates are newly opened void regions, "
+                    "not a trained pore/crack classifier."
+                ),
+                "Inputs are assumed to be registered and cropped to the same frame.",
+                "Inspect crack_tracks_t*.tif before interpreting per-crack Betti numbers.",
+            ],
+        }
+    )
+    _write_json(output / "crack_tracking.json", report)
+    print(f"Crack tracking written to {output}")
+    print(f"Tracked {len({record['track_id'] for record in result.object_records})} crack IDs")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rockct",
@@ -381,6 +742,142 @@ def build_parser() -> argparse.ArgumentParser:
     sr_baseline.add_argument("--order", choices=(1, 3), type=int, default=3)
     sr_baseline.add_argument("--mask-mode", choices=("auto", "full"), default="full")
     sr_baseline.set_defaults(handler=command_sr_baseline)
+
+    prepare_pair = subparsers.add_parser(
+        "prepare-sr-pair",
+        help="rigidly register paired LR/HR scans and write diagnostics",
+    )
+    prepare_pair.add_argument("--low", required=True, help="low-resolution volume")
+    prepare_pair.add_argument("--low-metadata", required=True)
+    prepare_pair.add_argument("--high", required=True, help="high-resolution reference volume")
+    prepare_pair.add_argument("--high-metadata", required=True)
+    prepare_pair.add_argument("--output", required=True)
+    prepare_pair.add_argument("--upsample-factor", type=int, default=10)
+    prepare_pair.add_argument("--shift-order", choices=(0, 1, 3), type=int, default=1)
+    prepare_pair.set_defaults(handler=command_prepare_sr_pair)
+
+    patches = subparsers.add_parser(
+        "prepare-sr-patches",
+        help="extract paired LR/HR patches for learned SR training",
+    )
+    patches.add_argument("--low", required=True, help="native low-resolution volume")
+    patches.add_argument("--low-metadata", required=True)
+    patches.add_argument("--high", required=True, help="registered high-resolution volume")
+    patches.add_argument("--high-metadata", required=True)
+    patches.add_argument("--output", required=True)
+    patches.add_argument("--scale", nargs=3, type=int, metavar=("Z", "Y", "X"))
+    patches.add_argument("--patch-size", nargs=2, type=int, default=(64, 64), metavar=("Y", "X"))
+    patches.add_argument("--stride", nargs=2, type=int, metavar=("Y", "X"))
+    patches.add_argument("--z-stride", type=int)
+    patches.add_argument("--context-slices", type=int, default=1)
+    patches.add_argument("--max-patches", type=int)
+    patches.add_argument("--seed", type=int, default=7)
+    patches.set_defaults(handler=command_prepare_sr_patches)
+
+    train_sr = subparsers.add_parser(
+        "train-sr",
+        help="train a compact local U-Net/EDSR-style SR baseline from patches",
+    )
+    train_sr.add_argument("--patches", required=True, help="directory from prepare-sr-patches")
+    train_sr.add_argument("--output", required=True)
+    train_sr.add_argument("--model", choices=("unet2d", "edsr2d"), default="edsr2d")
+    train_sr.add_argument("--scale", type=int, default=2, help="XY upscaling factor")
+    train_sr.add_argument("--epochs", type=int, default=5)
+    train_sr.add_argument("--batch-size", type=int, default=4)
+    train_sr.add_argument("--learning-rate", type=float, default=1e-4)
+    train_sr.add_argument("--validation-fraction", type=float, default=0.2)
+    train_sr.add_argument("--features", type=int, default=32)
+    train_sr.add_argument("--residual-blocks", type=int, default=4)
+    train_sr.add_argument("--device", default="auto")
+    train_sr.add_argument("--limit-patches", type=int)
+    train_sr.set_defaults(handler=command_train_sr)
+
+    infer = subparsers.add_parser(
+        "sr-infer",
+        help="apply a trained local SR checkpoint to a full LR volume",
+    )
+    infer.add_argument("input", help="low-resolution volume")
+    infer.add_argument("--checkpoint", required=True)
+    infer.add_argument("--output", required=True)
+    infer.add_argument("--reference", help="optional HR reference; uses its shape as target")
+    infer.add_argument("--target-shape", nargs=3, type=int, metavar=("Z", "Y", "X"))
+    infer.add_argument("--device", default="auto")
+    infer.set_defaults(handler=command_sr_infer)
+
+    validate = subparsers.add_parser(
+        "validate-sr",
+        help="compare any SR candidate against a registered HR reference",
+    )
+    validate.add_argument("--candidate", required=True)
+    validate.add_argument("--reference", required=True)
+    validate.add_argument("--output", required=True)
+    validate.add_argument("--metadata", help="reference/candidate voxel metadata JSON")
+    validate.add_argument("--voxel-size", nargs=3, type=float, metavar=("Z", "Y", "X"))
+    validate.add_argument("--mask-mode", choices=("auto", "full"), default="full")
+    validate.set_defaults(handler=command_validate_sr)
+
+    sr_methods = subparsers.add_parser(
+        "sr-methods",
+        help="list documented super-resolution methods and implementation status",
+    )
+    sr_methods.add_argument("--json", action="store_true")
+    sr_methods.set_defaults(handler=command_sr_methods)
+
+    comparison = subparsers.add_parser(
+        "make-comparison",
+        help="render corresponding LR, upscaled, HR, and error slices",
+    )
+    comparison.add_argument("--low", required=True, help="low-resolution input volume")
+    comparison.add_argument("--upscaled", required=True, help="upscaled candidate volume")
+    comparison.add_argument("--reference", required=True, help="high-resolution reference volume")
+    comparison.add_argument("--output", required=True, help="destination PNG")
+    comparison.add_argument(
+        "--slice",
+        nargs=3,
+        type=int,
+        metavar=("Z", "Y", "X"),
+        help="target-space slice positions; default: volume centre",
+    )
+    comparison.set_defaults(handler=command_make_comparison)
+
+    view = subparsers.add_parser(
+        "view-comparison",
+        help="interactively scroll aligned LR, upscaled, HR, error, and void layers",
+    )
+    view.add_argument("--low", required=True, help="low-resolution input volume")
+    view.add_argument("--upscaled", required=True, help="upscaled candidate volume")
+    view.add_argument("--reference", required=True, help="high-resolution reference volume")
+    view.add_argument("--metadata", help="reference metadata JSON for physical voxel scale")
+    view.add_argument("--mask-mode", choices=("auto", "full"), default="full")
+    view.add_argument("--no-segmentation", action="store_true")
+    view.set_defaults(handler=command_view_comparison)
+
+    trace = subparsers.add_parser(
+        "trace-cracks",
+        help="track crack candidates through aligned binary void/crack masks",
+    )
+    trace.add_argument("inputs", nargs="+", help="chronological binary void/crack mask volumes")
+    trace.add_argument("--output", required=True)
+    trace.add_argument("--metadata", help="metadata JSON containing voxel spacing")
+    trace.add_argument("--voxel-size", nargs=3, type=float, metavar=("Z", "Y", "X"))
+    trace.add_argument("--sample-mask", help="optional binary sample mask")
+    trace.add_argument(
+        "--input-kind",
+        choices=("void", "crack"),
+        default="void",
+        help="void = infer cracks from new void growth; crack = masks are already cracks",
+    )
+    trace.add_argument("--min-crack-voxels", type=int, default=8)
+    trace.add_argument("--min-new-voxels", type=int, default=4)
+    trace.add_argument("--min-initial-elongation", type=float, default=3.0)
+    trace.add_argument("--link-radius", type=int, default=1)
+    trace.add_argument(
+        "--boundary-tolerance",
+        type=int,
+        default=0,
+        help="ignore new void inside this many voxels of the previous void mask",
+    )
+    trace.set_defaults(handler=command_trace_cracks)
     return parser
 
 

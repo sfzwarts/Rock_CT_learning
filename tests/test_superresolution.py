@@ -1,6 +1,12 @@
 import numpy as np
 
-from rockct.superresolution import compare_binary_masks, compare_images, interpolate_volume
+from rockct.superresolution import (
+    available_superresolution_methods,
+    compare_binary_masks,
+    compare_images,
+    get_superresolution_method,
+    interpolate_volume,
+)
 
 
 def test_interpolation_reaches_target_shape():
@@ -24,3 +30,11 @@ def test_identical_comparisons_are_perfect():
     assert image_metrics.structural_similarity == 1.0
     assert mask_metrics["dice"] == 1.0
     assert mask_metrics["intersection_over_union"] == 1.0
+
+
+def test_superresolution_registry_contains_requested_research_options():
+    keys = {method.key for method in available_superresolution_methods()}
+
+    assert {"unet2d", "swinir", "hat", "dreamsr", "teasr", "tsd-sr"} <= keys
+    assert get_superresolution_method("U-Net").key == "unet2d"
+    assert get_superresolution_method("tsd_sr").key == "tsd-sr"
